@@ -16,24 +16,26 @@ try:
     from PIL import Image, ImageOps
 
     Image.MAX_IMAGE_PIXELS = 40_000_000  # ከዚህ በላይ ያለ ምስል (decompression bomb) ውድቅ ይሆናል
-except Exception:  # Pillow ካልተጫነ
+    _RESAMPLE_BOX = getattr(Image, "Resampling", Image).BOX
+except Exception:
     Image = ImageOps = None
+    _RESAMPLE_BOX = None
     log.warning("Pillow አልተጫነም")
 
 try:
     import numpy as np
-except Exception:  # numpy ካልተጫነ ትክክለኛ ቅጂ ብቻ ይታገዳል
+except Exception:
     np = None
     log.warning("numpy አልተጫነም")
 
 try:
     import pytesseract
-except Exception:  # ላይብረሪው ካልተጫነ
+except Exception:
     pytesseract = None
     log.warning("pytesseract አልተጫነም")
 
-OCR_TIMEOUT = 45  # ሰከንድ፤ tesseract ሂደቱ ራሱ ይቋረጣል (ከዚህ በፊት thread ብቻ ይቀር ነበር)
-MAX_SIDE = 3000  # ከዚህ የሚበልጥ ምስል ይቀነሳል
+OCR_TIMEOUT = 45  # ሰከንድ፤ tesseract ሂደቱ ራሱ ይቋረጣል
+MAX_SIDE = 3000   # ከዚህ የሚበልጥ ምስል ይቀነሳል
 _SLOTS = threading.Semaphore(2)  # በአንድ ጊዜ ቢበዛ 2 OCR፤ ሰርቨሩ እንዳይደክም
 
 _AMOUNT_WORDS = ("etb", "birr", "amount", "total", "paid", "debit", "transfer", "sent")
@@ -45,7 +47,8 @@ def available() -> bool:
 
 def read_text(data: bytes) -> str:
     with _SLOTS:
-        img = Image.open(io.BytesIO(data)).convert("L")
+        with Image.open(io.BytesIO(data)) as raw:
+            img = raw.convert("L")
         w, h = img.size
         if max(w, h) > MAX_SIDE:
             img.thumbnail((MAX_SIDE, MAX_SIDE))
@@ -60,13 +63,18 @@ BLOCK_DIFF = 12                         # አንድ ብሎክ "ተለየ" የሚ
 
 
 def thumb(data: bytes):
-    """የምስሉን ትንሽ ግራጫ ቅጂ (zlib የተጨመቀ bytes) ይመልሳል። ድጋሚ የተላከ፣ የተጨመቀ ወይም መጠኑ የተቀየረ
-    ተመሳሳይ ስክሪንሾት ከዋናው ጋር በጣም ይመሳሰላል። ማንበብ ካልተቻለ None።"""
+    """የምስሉን ትንሽ ግራጫ ቅጂ (zlib የተጨመቀ bytes) ይመልሳል።
+
+    ድጋሚ የተላከ፣ የተጨመቀ ወይም መጠኑ የተቀየረ ተመሳሳይ ስክሪንሾት ከዋናው ጋር በጣም ይመሳሰላል።
+    ማንበብ ካልተቻለ None ይመልሳል።
+    """
     if Image is None or np is None:
         return None
     try:
-        img = ImageOps.exif_transpose(Image.open(io.BytesIO(data)))
-        return zlib.compress(img.convert("L").resize((THUMB_W, THUMB_H), Image.BOX).tobytes(), 6)
+        with Image.open(io.BytesIO(data)) as raw:
+            img = ImageOps.exif_transpose(raw)
+            gray = img.convert("L").resize((THUMB_W, THUMB_H), _RESAMPLE_BOX)
+            return zlib.compress(gray.tobytes(), 6)
     except Exception:
         log.exception("thumb failed")
         return None
@@ -77,8 +85,7 @@ def to_array(blob: bytes):
 
 
 def differing_blocks(a, b) -> int:
-    """ሁለት ቅጂዎች (to_array ውጤት) በስንት ብሎክ እንደሚለያዩ። ትንሽ ቁጥር = ተመሳሳይ ምስል።
-    በአንድ ደረሰኝ ላይ ሰዓት ብቻ ቢለያይ ጥቂት ብሎኮች ይለያሉ፤ የሌላ ደንበኛ ደረሰኝ ብዙ ብሎኮች ይለያሉ።"""
+    """ሁለት ቅጂዎች (to_array ውጤት) በስንት ብሎክ እንደሚለያዩ ይመልሳል።"""
     d = np.abs(a - b)
     blocks = d.reshape(THUMB_H // BLOCK, BLOCK, THUMB_W // BLOCK, BLOCK).mean(axis=(1, 3))
     return int((blocks > BLOCK_DIFF).sum())
@@ -98,24 +105,20 @@ def _numbers(line: str):
 
 
 def _ref_found(ref: str, text: str) -> bool:
-    """የግብይት ቁጥሩ እንደ ሙሉ ቃል (ወይም ረጅም ከሆነ በአንድ መስመር ውስጥ) መታየት አለበት።
-    አጭር ቁጥር በሌላ ጽሑፍ ውስጥ በአጋጣሚ ተደብቆ እንዳያልፍ።"""
+    """የግብይት ቁጥሩ እንደ ሙሉ ቃል (ወይም ረጅም ከሆነ በአንድ መስመር ውስጥ) መታየት አለበት።"""
     target = _norm_alnum(ref)
     if not target:
         return False
     for line in text.splitlines():
         if any(_norm_alnum(tok) == target for tok in re.findall(r"[A-Za-z0-9]+", line)):
             return True
-        if len(target) >= 8 and target in _norm_alnum(line):  # በ OCR የተቆራረጠ ቁጥር
+        if len(target) >= 8 and target in _norm_alnum(line):
             return True
     return False
 
 
 def analyze(text: str, price: int, ref: str, names) -> dict:
-    """ጽሑፉ ውስጥ መጠን፣ የተቀባይ ስም እና የግብይት ቁጥር መኖራቸውን ይፈትሻል።
-
-    amount_strong፦ መጠኑ «ETB/Birr/Amount…» ባለበት መስመር ላይ ተገኝቷል (አስተማማኝ)።
-    amount፦ መጠኑ የትኛውም ቦታ ተገኝቷል (ደካማ ሊሆን ይችላል)።"""
+    """ጽሑፉ ውስጥ መጠን፣ የተቀባይ ስም እና የግብይት ቁጥር መኖራቸውን ይፈትሻል።"""
     strong = weak = False
     for line in text.splitlines():
         low = line.lower()
